@@ -1,5 +1,9 @@
 # Vobiz XML streaming × Gemini Live
 
+[![ci](https://github.com/vobiz-ai/Vobiz-Gemini-Live-Streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/vobiz-ai/Vobiz-Gemini-Live-Streaming/actions/workflows/ci.yml)
+[![python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 A phone-callable voice agent: Vobiz `<Stream>` XML on one side, the **Gemini
 Live API** on the other, bridged by one small FastAPI process.
 
@@ -134,7 +138,7 @@ And on a real PSTN call (44 s answered, 2189 media frames in, 928 KB played):
 | Checkpoints | 5 sent, 5 `PlayedStream` callbacks returned |
 | `end_call` | goodbye played, then the stream closed and Vobiz ran `<Hangup/>` |
 | Line quality | MOS 4.5, jitter 0, packet loss 0.27 %, codec PCMU |
-| Cost | ₹0.65 = ₹0.45 voice + ₹0.20 stream (CDR, `billing_status: completed`) |
+| Billing | voice and stream billed as separate line items, both present only in the CDR — the hangup webhook reports zero cost |
 
 ---
 
@@ -218,6 +222,22 @@ Each of these cost a debugging pass:
 
 ---
 
+## What never belongs in the repo
+
+`.gitignore` already covers all of it, but know what you are keeping locally:
+
+| Path | Contents |
+|---|---|
+| `.env` | your Gemini key and Vobiz auth token |
+| `data/*.json` | full transcripts of real calls, keyed by CallUUID |
+| `media/reply.wav` | recorded agent audio from the last mock run |
+| `*.log` | answer XML, callback payloads and phone numbers |
+
+Transcripts and recordings are personal data in most jurisdictions. If you add
+storage, decide on retention before you add the feature, and tell callers.
+
+---
+
 ## Configuration
 
 Everything is env-driven — see [`.env.example`](.env.example). The ones worth
@@ -248,3 +268,40 @@ PUBLIC_URL=https://voice.example.com .venv/bin/python app.py
 
 Behind a reverse proxy, WebSocket upgrades on `/ws` must be forwarded, and the
 idle timeout has to exceed your longest call.
+
+---
+
+## Docs
+
+- [The Vobiz bidirectional `<Stream>` protocol](docs/vobiz-stream-protocol.md) —
+  every event and control message, the format rules, and the failure mode next
+  to each one. Useful even if you are bridging to something other than Gemini.
+- [Gemini Live API](https://ai.google.dev/gemini-api/docs/live) · [`google-genai` SDK](https://github.com/googleapis/python-genai)
+- [Vobiz `<Stream>` reference](https://vobiz.ai/docs/xml/stream) · [audio formats](https://vobiz.ai/docs/xml/stream/audio-formats) · [stream events](https://vobiz.ai/docs/xml/stream/stream-events) · [playAudio](https://vobiz.ai/docs/xml/stream/play-audio)
+
+## Contributing
+
+Contributions are genuinely welcome — **happy to have you be part of this**.
+Bug reports, a format combination you got working, a provider you bridged to
+instead of Gemini, better resampling, a deployment recipe: all of it is useful.
+
+Two small asks before a pull request:
+
+- run `python selftest.py`, and if the change touches the bridge run
+  `python mock_vobiz.py` too and paste what it printed;
+- keep real call data out of the diff — no transcripts, recordings, call UUIDs,
+  account IDs or phone numbers.
+
+Not sure whether an idea fits, or want to talk through an integration first?
+**Reach out** — open an issue, or message
+[Piyush Sahoo on LinkedIn](https://www.linkedin.com/in/piyush-s713/).
+
+## Maintainer
+
+Managed and maintained by
+**[Piyush Sahoo](https://www.linkedin.com/in/piyush-s713/)** at
+[Vobiz](https://vobiz.ai).
+
+## License
+
+[MIT](LICENSE) — use it commercially, fork it, ship it. No warranty.

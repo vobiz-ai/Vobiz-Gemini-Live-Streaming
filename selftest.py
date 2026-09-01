@@ -36,6 +36,11 @@ import gemini_live  # noqa: E402
 
 PASSED = 0
 FAILED = 0
+SKIPPED = 0
+
+# CI runs the offline half of this file with no credentials at all, so the
+# checks that need an API key report as skipped rather than failing the build.
+HAS_KEY = bool(os.getenv("GEMINI_API_KEY", "").strip())
 
 
 def check(name: str, condition: bool, detail: str = ""):
@@ -46,6 +51,12 @@ def check(name: str, condition: bool, detail: str = ""):
     else:
         FAILED += 1
         print(f"  FAIL  {name}" + (f"  — {detail}" if detail else ""))
+
+
+def skip(name: str, why: str):
+    global SKIPPED
+    SKIPPED += 1
+    print(f"  skip  {name}  — {why}")
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +163,10 @@ def test_xml():
 def test_config():
     print("\nconfiguration")
     cfg = gemini_live.status()
-    check("GEMINI_API_KEY is set", cfg["api_key"] == "set")
+    if HAS_KEY:
+        check("GEMINI_API_KEY is set", cfg["api_key"] == "set")
+    else:
+        skip("GEMINI_API_KEY is set", "no key in the environment")
     check("a model is configured", bool(cfg["model"]), cfg["model"])
 
     out_encoding, out_rate = audio.parse_content_type(gemini_live.OUTPUT_CONTENT_TYPE)
@@ -240,11 +254,18 @@ def main():
     test_config()
     test_xml()
     if args.gemini:
-        asyncio.run(test_gemini_live())
+        if HAS_KEY:
+            asyncio.run(test_gemini_live())
+        else:
+            print("\nGemini Live session (real API call)")
+            skip("live session", "GEMINI_API_KEY is not set")
 
     print()
     print("=" * 72)
-    print(f"  {PASSED} passed, {FAILED} failed")
+    summary = f"  {PASSED} passed, {FAILED} failed"
+    if SKIPPED:
+        summary += f", {SKIPPED} skipped"
+    print(summary)
     print("=" * 72)
     sys.exit(1 if FAILED else 0)
 
