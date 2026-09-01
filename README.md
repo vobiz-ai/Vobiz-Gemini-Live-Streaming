@@ -123,6 +123,19 @@ Run against `gemini-3.1-flash-live-preview` on 2026-09-01.
 | L16 16 kHz in / 24 kHz out | pass, no resampling |
 | μ-law 8 kHz in / out | pass — *"Yes, I can hear you loud and clear."* |
 
+And on a real PSTN call (44 s answered, 2189 media frames in, 928 KB played):
+
+| Signal | Result |
+|---|---|
+| `StartStream` → WebSocket open | 48 ms after the answer XML |
+| Gemini session ready | 758 ms after `start` |
+| Greeting heard by the caller | `PlayedStream` for `turn-1` |
+| Barge-in | 2 × `clearAudio`, each confirmed by a Vobiz `ClearedAudio` |
+| Checkpoints | 5 sent, 5 `PlayedStream` callbacks returned |
+| `end_call` | goodbye played, then the stream closed and Vobiz ran `<Hangup/>` |
+| Line quality | MOS 4.5, jitter 0, packet loss 0.27 %, codec PCMU |
+| Cost | ₹0.65 = ₹0.45 voice + ₹0.20 stream (CDR, `billing_status: completed`) |
+
 ---
 
 ## How it works
@@ -192,6 +205,13 @@ Each of these cost a debugging pass:
   Vobiz is sending, and it changes the moment someone edits the XML.
 - **Declaring a sample rate does not resample anything.** Sending 16 kHz bytes
   under `sampleRate: 24000` produces distortion or silence, not an error.
+- **`stream_termination_reason: "Connection error"` in the CDR is normal** when
+  the app closes the socket itself, as `end_call` does. Vobiz has no separate
+  label for a deliberate close by the application.
+- **Pin `GEMINI_LANGUAGE` for a real phone line.** With language detection left
+  on auto, background noise and accented speech get transcribed as whatever
+  language fits best, and the model answers in kind. On an Indian line,
+  `en-IN` keeps it steady.
 - **24 kHz playback does not mean 24 kHz at the handset.** If the phone leg is
   G.711 at 8 kHz, Vobiz downconverts anyway. The gain is in not degrading the
   TTS before it reaches Vobiz.

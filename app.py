@@ -213,6 +213,11 @@ async def stream_ws(websocket: WebSocket):
             await session.handle(await websocket.receive_text())
     except WebSocketDisconnect:
         logger.info("WebSocket closed by Vobiz")
+    except RuntimeError as exc:
+        # When the agent hangs up itself (the end_call tool closes the socket),
+        # the next receive_text() raises RuntimeError — "not connected" — rather
+        # than WebSocketDisconnect. That is a normal end of call, not an error.
+        logger.info(f"WebSocket already closed: {exc}")
     except Exception as exc:
         logger.error(f"WebSocket error: {type(exc).__name__}: {exc}")
     finally:
