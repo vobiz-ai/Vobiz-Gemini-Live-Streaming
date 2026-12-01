@@ -1,0 +1,6 @@
+# Caddy gets and renews the TLS certificate by itself and forwards WebSocket
+# upgrades on /ws without extra configuration. Replace the hostname with yours;
+# <ip-with-dashes>.sslip.io works when you have no domain.
+voice.example.com {
+	reverse_proxy 127.0.0.1:8000
+}
