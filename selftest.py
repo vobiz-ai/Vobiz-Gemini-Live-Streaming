@@ -186,6 +186,40 @@ def test_config():
           gemini_live.GEMINI_VOICE)
 
 
+def test_noise_gate():
+    print("\nnoise gate and VAD settings")
+    import array, math, random
+    rng = random.Random(1)
+
+    def frame(amp):
+        return array.array("h", [int(amp * math.sin(2 * math.pi * 300 * i / 16000) + rng.gauss(0, amp * 0.2))
+                                 for i in range(320)]).tobytes()
+
+    def passed(gate, amp, n):
+        return sum(any(any(f) for f in gate.process(frame(amp), 16000)) for _ in range(n))
+
+    g = gemini_live.NoiseGate()
+    passed(g, 400, 150)                       # learn a café-level background
+    check("background chatter is blocked once learned", passed(g, 400, 50) == 0)
+    check("a short clink does not open the gate", passed(g, 3000, 2) == 0)
+    passed(g, 400, 30)
+    check("the caller at the phone gets through", passed(g, 4000, 60) >= 55)
+    q = gemini_live.NoiseGate()
+    passed(q, 60, 150)
+    check("a soft caller in a quiet room gets through", passed(q, 1200, 60) >= 55)
+    out = gemini_live.NoiseGate().process(frame(10), 16000)
+    check("a closed gate sends silence of the same length",
+          len(out) == 1 and len(out[0]) == 640 and not any(out[0]))
+
+    config = gemini_live.live_config()
+    if gemini_live.VAD_START_SENSITIVITY:
+        det = config.realtime_input_config.automatic_activity_detection
+        check("VAD start sensitivity is applied", det.start_of_speech_sensitivity is not None,
+              gemini_live.VAD_START_SENSITIVITY)
+    if gemini_live.PROACTIVE_AUDIO:
+        check("proactive audio is applied", bool(config.proactivity and config.proactivity.proactive_audio))
+
+
 async def test_gemini_live():
     print("\nGemini Live session (real API call)")
     if not gemini_live.GEMINI_API_KEY:
@@ -195,7 +229,7 @@ async def test_gemini_live():
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=gemini_live.GEMINI_API_KEY)
+    client = genai.Client(api_key=gemini_live.GEMINI_API_KEY, http_options={"api_version": "v1beta"})
     audio_bytes = 0
     text = []
     try:
@@ -252,6 +286,7 @@ def main():
 
     test_audio()
     test_config()
+    test_noise_gate()
     test_xml()
     if args.gemini:
         if HAS_KEY:

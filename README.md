@@ -18,8 +18,10 @@ turn-taking logic in this repo. What is left is format handling, barge-in and
 the Vobiz protocol.
 
 **Verified working** — greeting, transcription, replies, barge-in, and the model
-hanging up by itself, over both Vobiz audio formats. See
-[Test results](#test-results).
+hanging up by itself, over both Vobiz audio formats. Last re-verified on
+1 December 2026 with `gemini-3.8-live` on an inbound Vobiz number, including a
+noisy-café test. See [Test results](#test-results) and
+[Background noise and false interruptions](#background-noise-and-false-interruptions).
 
 ---
 
@@ -39,6 +41,30 @@ converts — but each conversion costs quality and a little latency.
 
 > **Never put `rate=24000` on `<Stream>`.** Vobiz parses the XML and tries, but
 > no usable media stream is delivered. 24 kHz belongs only in `playAudio`.
+
+---
+
+## Choosing a Live model
+
+Measured on 1 December 2026 from a Google Cloud VM in Mumbai (`asia-south1`),
+next to Vobiz's India media. Each model heard the same spoken question; the
+time is from the end of the caller's speech to the first audio of the reply.
+
+| Model | End of speech → first reply audio | Notes |
+|---|---|---|
+| `gemini-3.8-live` | **0.79 s** median (0.69–0.93) | newest; the default here |
+| `gemini-3.1-flash-live-preview` | **0.76 s** median (0.71–0.78) | effectively tied |
+| `gemini-2.5-flash-native-audio-*` (3 versions) | 2.5–4.4 s | native audio; turning thinking off did not help |
+| `gemini-3.8-live-extended-thinking` | — | needs a thinking level set; not tried |
+
+All of them take speech in and give speech out inside one Live session, so
+there is no separate STT or TTS provider. Only the 2.5 native-audio models
+accept native-audio-only options such as affective dialog. For a phone agent,
+the 3.x models' extra 2–3 s of speed matters more.
+
+The session is two-way at the connection level: the model keeps listening while
+it speaks and stops when the caller talks over it. It still takes turns; it does
+not speak and listen over each other the way a full-duplex model does.
 
 ---
 
@@ -64,7 +90,7 @@ often, so check which ones your key can use:
 ## Run it
 
 ```bash
-.venv/bin/python selftest.py --gemini   # 41 checks, no phone call
+.venv/bin/python selftest.py --gemini   # offline checks + a real Gemini session, no phone call
 .venv/bin/python app.py                 # starts ngrok if PUBLIC_URL is empty
 .venv/bin/python call.py                # dials TO_NUMBER — pick up and talk
 ```
@@ -140,6 +166,75 @@ And on a real PSTN call (44 s answered, 2189 media frames in, 928 KB played):
 | Line quality | MOS 4.5, jitter 0, packet loss 0.27 %, codec PCMU |
 | Billing | voice and stream billed as separate line items, both present only in the CDR — the hangup webhook reports zero cost |
 
+Re-verified on 1 December 2026 with `gemini-3.8-live`, deployed on a Google
+Cloud VM in Mumbai behind Caddy, answering an inbound Vobiz number:
+
+| Test | Result |
+|---|---|
+| `selftest.py --gemini` | all passed |
+| Inbound call to the Vobiz number | greeting, correct answer, `end_call` after the caller's goodbye |
+| End of caller speech → first reply audio | about 0.8 s |
+| Hindi caller | answered in Hindi |
+| Noisy-café test | see [the next section](#background-noise-and-false-interruptions) |
+
+---
+
+## Background noise and false interruptions
+
+On a real line the agent can keep stopping mid-sentence. The cause is Gemini's
+voice activity detection, which at the API default treats any speech-like sound
+as the caller talking: a conversation at the next table, a TV, clattering
+crockery. Each detection interrupts the agent, the noise gets transcribed (often
+as some other language) and the model answers it.
+
+This repo handles it in four layers, all set in `.env`:
+
+1. **Less sensitive VAD.** `VAD_START_SENSITIVITY=LOW`, with
+   `VAD_PREFIX_PADDING_MS=300` so speech must last 300 ms before it counts.
+2. **Proactive audio.** `PROACTIVE_AUDIO=true` lets the model decide not to
+   answer audio that is not meant for it.
+3. **The prompt.** The system prompt in `.env.example` tells the model there may
+   be other people and noise on the line, to ignore speech not directed at it,
+   and to stay silent rather than answer something unclear.
+4. **A noise gate in the bridge.** `NOISE_GATE=true`. The caller is close to the
+   phone; everything else is quieter. The gate tracks the line's background
+   level and sends Gemini silence instead of anything below
+   `NOISE_GATE_RATIO` × that level. It needs 60 ms of sustained sound to open, so
+   clicks and clinks are skipped, keeps 200 ms of audio from before it opened so
+   word onsets survive, and stays open 400 ms after speech.
+
+### Measured
+
+`tools/make_noise_test.py` builds a 32 s recording of a caller in a busy café:
+chatter from other tables, crockery and room noise, with the caller's question
+only about 8.5 dB above it. Vobiz played it into a real call to the agent's
+number:
+
+| Setup | Interruptions per call | Caller's question answered |
+|---|---|---|
+| API defaults | 5, 3 | 0 of 2 (it answered the next table's tea order) |
+| Layers 1–3 | 0, 3 | 1 of 2 |
+| Layers 1–4, gate at 2.5× | 2, 3, 1 | 3 of 3 |
+| Layers 1–4, gate at 4× with 60 ms attack (the defaults here) | 0, 2, 3 | 2 of 3 |
+| Quiet line, layers 1–4 | 0–1 | yes |
+
+That test is harsher than most real calls. What still gets through is other
+voices almost as loud as the caller; loudness cannot separate those. For that,
+put a background-voice-cancellation model (for example Krisp) in front of
+Gemini, or use a framework that includes one.
+
+To test your own line:
+
+```bash
+pip install numpy
+python tools/make_noise_test.py media/noisytest.wav
+```
+
+Serve the file over HTTPS and have Vobiz call your agent with an answer URL that
+returns `<Response><Play>https://your.host/noisytest.wav</Play><Hangup/></Response>`,
+then count `Barge-in` in the log. Lower `NOISE_GATE_RATIO` if quiet callers are
+being cut, raise it if background talk still interrupts.
+
 ---
 
 ## How it works
@@ -190,6 +285,8 @@ mid-word.
 | `mock_vobiz.py` | fake Vobiz client — full conversation, no phone call |
 | `selftest.py` | offline checks plus a real Gemini Live session |
 | `models.py` | which models your key can use for the Live API |
+| `tools/make_noise_test.py` | builds the noisy-café test recording |
+| `deploy/` | systemd unit and Caddyfile for a VM install |
 
 ---
 
@@ -212,10 +309,15 @@ Each of these cost a debugging pass:
 - **`stream_termination_reason: "Connection error"` in the CDR is normal** when
   the app closes the socket itself, as `end_call` does. Vobiz has no separate
   label for a deliberate close by the application.
-- **Pin `GEMINI_LANGUAGE` for a real phone line.** With language detection left
-  on auto, background noise and accented speech get transcribed as whatever
-  language fits best, and the model answers in kind. On an Indian line,
-  `en-IN` keeps it steady.
+- **Pin `GEMINI_LANGUAGE` for a real phone line, but do not rely on it alone.**
+  With language detection left on auto, background noise and accented speech
+  get transcribed as whatever language fits best, and the model answers in kind.
+  `en-IN` keeps an Indian line steadier, yet noise can still come through as
+  Spanish or Portuguese; the noise layers above are what stop the model
+  answering it.
+- **Recent `google-genai` versions need `api_version="v1beta"` for the Live
+  API.** Without it the session fails with HTTP 404 and `models.py` lists zero
+  Live models. The client here pins it.
 - **24 kHz playback does not mean 24 kHz at the handset.** If the phone leg is
   G.711 at 8 kHz, Vobiz downconverts anyway. The gain is in not degrading the
   TTS before it reaches Vobiz.
@@ -245,14 +347,19 @@ tuning:
 
 | Key | Default | Notes |
 |---|---|---|
-| `GEMINI_MODEL` | `gemini-3.1-flash-live-preview` | `models.py` lists valid ones |
+| `GEMINI_MODEL` | `gemini-3.8-live` | `models.py` lists valid ones |
 | `GEMINI_VOICE` | `Aoede` | Puck, Charon, Kore, Fenrir, Leda, Orus, Zephyr |
 | `GEMINI_LANGUAGE` | *(auto)* | BCP-47, e.g. `en-IN`, `hi-IN` |
 | `STREAM_CONTENT_TYPE` | `audio/x-l16;rate=16000` | Vobiz → app. Never 24000 |
 | `OUTPUT_SAMPLE_RATE` | `24000` | app → Vobiz |
 | `PLAY_CHUNK_MS` | `20` | the docs ask for 20–60 ms |
 | `ENABLE_END_CALL` | `true` | lets the model hang up |
-| `VAD_SILENCE_MS` | *(API default)* | raise it if the agent interrupts thinking pauses |
+| `VAD_SILENCE_MS` | *(API default)* | `500` in `.env.example`; raise it if the agent interrupts thinking pauses |
+| `VAD_START_SENSITIVITY` | *(API default, HIGH)* | `LOW` in `.env.example`, so background sound rarely counts as the caller |
+| `VAD_PREFIX_PADDING_MS` | *(API default)* | `300` in `.env.example` |
+| `PROACTIVE_AUDIO` | `false` | `true` in `.env.example` |
+| `NOISE_GATE` | `false` | `true` in `.env.example`; see the noise section |
+| `NOISE_GATE_RATIO` | `2.5` | `4` in `.env.example`; × the line's background level |
 | `GREETING_XML` | *(none)* | a `<Speak>` before the stream connects |
 
 ---
@@ -268,6 +375,27 @@ PUBLIC_URL=https://voice.example.com .venv/bin/python app.py
 
 Behind a reverse proxy, WebSocket upgrades on `/ws` must be forwarded, and the
 idle timeout has to exceed your longest call.
+
+### On a VM, next to Vobiz media
+
+For Indian numbers, a VM in Mumbai (Google Cloud `asia-south1`) keeps the
+round trip to Vobiz short. An `e2-small` is enough for a demo line. The reference
+deployment uses Debian 12, Caddy for TLS and systemd:
+
+```bash
+sudo apt-get install -y python3-venv caddy        # Caddy from its official apt repo
+sudo mkdir -p /opt/gemlive && sudo cp -r . /opt/gemlive && cd /opt/gemlive
+sudo python3 -m venv venv && sudo venv/bin/pip install -r requirements.txt
+sudo cp .env.example .env                            # set PUBLIC_URL, HTTP_PORT and the prompt
+sudo install -m 600 /dev/null .secrets               # GEMINI_API_KEY, VOBIZ_AUTH_ID, VOBIZ_AUTH_TOKEN
+sudo cp deploy/gemlive.service /etc/systemd/system/ && sudo systemctl enable --now gemlive
+sudo cp deploy/Caddyfile.example /etc/caddy/Caddyfile && sudo systemctl reload caddy
+```
+
+Open ports 80 and 443 to the VM. Then, in the Vobiz console, create an
+application whose answer URL is `https://<your host>/answer` (POST) and hangup
+URL is `https://<your host>/hangup`, and link your number to it. Calls to the
+number now reach the agent.
 
 ---
 

@@ -25,11 +25,15 @@ keeps hearing a reply the model has already abandoned.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
+import collections
 import json
 import logging
+import math
 import os
+import time
 
 from google import genai
 from google.genai import types
@@ -42,7 +46,7 @@ logger = logging.getLogger("gemini")
 # Configuration
 # ---------------------------------------------------------------------------
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-live-preview")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-live")
 GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Aoede")
 GEMINI_LANGUAGE = os.getenv("GEMINI_LANGUAGE", "").strip()
 
@@ -67,6 +71,72 @@ PLAY_CHUNK_MS = int(os.getenv("PLAY_CHUNK_MS", "20"))
 
 VAD_SILENCE_MS = os.getenv("VAD_SILENCE_MS", "").strip()
 VAD_PREFIX_PADDING_MS = os.getenv("VAD_PREFIX_PADDING_MS", "").strip()
+# LOW makes background noise far less likely to count as the caller speaking
+# (and so interrupting the agent). Empty = the API default (HIGH).
+VAD_START_SENSITIVITY = os.getenv("VAD_START_SENSITIVITY", "").strip().upper()
+VAD_END_SENSITIVITY = os.getenv("VAD_END_SENSITIVITY", "").strip().upper()
+# Lets the model decide not to answer audio that isn't meant for it.
+PROACTIVE_AUDIO = os.getenv("PROACTIVE_AUDIO", "false").lower() == "true"
+
+# Noise gate: only audio clearly louder than the line's background reaches
+# Gemini; everything else is sent as silence. The caller is close to the phone,
+# while background talk, TV and clatter are quieter, so loudness separates them
+# where Gemini's own VAD (which reacts to any speech) cannot.
+NOISE_GATE = os.getenv("NOISE_GATE", "false").lower() == "true"
+NOISE_GATE_RATIO = float(os.getenv("NOISE_GATE_RATIO", "2.5"))     # x background level
+NOISE_GATE_MIN_RMS = float(os.getenv("NOISE_GATE_MIN_RMS", "250"))  # int16 RMS floor
+NOISE_GATE_HOLD_MS = int(os.getenv("NOISE_GATE_HOLD_MS", "400"))    # stay open after speech
+NOISE_GATE_PREROLL_MS = int(os.getenv("NOISE_GATE_PREROLL_MS", "200"))  # keep word onsets
+NOISE_GATE_ATTACK_MS = int(os.getenv("NOISE_GATE_ATTACK_MS", "60"))   # loud this long to open (skips clicks, clinks)
+
+
+class NoiseGate:
+    """Per-call gate on 16-bit mono PCM frames, tracking the background level."""
+
+    def __init__(self):
+        self.levels: collections.deque[float] = collections.deque(maxlen=250)  # last ~5 s, every frame
+        self.preroll: collections.deque[bytes] = collections.deque()
+        self.preroll_bytes = 0
+        self.hold_ms = 0.0  # audio time the gate stays open for
+        self.loud_ms = 0.0  # how long the signal has been loud while the gate is closed
+        self.frames = self.passed = 0
+
+    def threshold(self) -> float:
+        return max(NOISE_GATE_MIN_RMS, self.floor() * NOISE_GATE_RATIO)
+
+    def floor(self) -> float:
+        """Background level: the quietest fifth of recent frames (the gaps between words)."""
+        if len(self.levels) < 10:
+            return 0.0
+        ordered = sorted(self.levels)
+        return ordered[len(ordered) // 5]
+
+    def process(self, pcm: bytes, rate: int) -> list[bytes]:
+        """Returns the frames to send: real audio while open, silence while closed."""
+        self.frames += 1
+        a = array.array("h", pcm)
+        rms = math.sqrt(sum(x * x for x in a) / max(len(a), 1))
+        frame_ms = 1000 * len(pcm) / (2 * rate)
+        loud = rms > self.threshold()
+        self.levels.append(rms)
+        self.loud_ms = self.loud_ms + frame_ms if loud else 0.0
+        if loud and (self.hold_ms > 0 or self.loud_ms >= NOISE_GATE_ATTACK_MS):
+            self.hold_ms = NOISE_GATE_HOLD_MS
+        if self.hold_ms > 0:
+            self.hold_ms -= frame_ms
+            out = list(self.preroll) + [pcm]
+            self.preroll.clear(); self.preroll_bytes = 0
+            self.passed += 1
+            return out
+        self.preroll.append(pcm); self.preroll_bytes += len(pcm)
+        limit = rate * 2 * NOISE_GATE_PREROLL_MS // 1000
+        while self.preroll_bytes > limit:
+            self.preroll_bytes -= len(self.preroll.popleft())
+        return [bytes(len(pcm))]
+
+    def summary(self) -> str:
+        pct = 100 * self.passed / max(self.frames, 1)
+        return f"noise gate passed {pct:.0f}% of frames, background RMS {self.floor():.0f}, threshold {self.threshold():.0f}"
 
 ENABLE_END_CALL = os.getenv("ENABLE_END_CALL", "true").lower() == "true"
 
@@ -103,6 +173,14 @@ def status() -> dict:
         "api_key": "set" if GEMINI_API_KEY else "MISSING",
         "playback": f"{out_encoding}/{OUTPUT_SAMPLE_RATE} in {PLAY_CHUNK_MS}ms frames",
         "end_call_tool": ENABLE_END_CALL,
+        "vad": {
+            "start_sensitivity": VAD_START_SENSITIVITY or "default",
+            "end_sensitivity": VAD_END_SENSITIVITY or "default",
+            "prefix_padding_ms": VAD_PREFIX_PADDING_MS or "default",
+            "silence_ms": VAD_SILENCE_MS or "default",
+        },
+        "proactive_audio": PROACTIVE_AUDIO,
+        "noise_gate": f"on, {NOISE_GATE_RATIO}x background, min RMS {NOISE_GATE_MIN_RMS:.0f}" if NOISE_GATE else "off",
     }
 
 
@@ -127,15 +205,24 @@ def live_config() -> types.LiveConnectConfig:
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
 
-    if VAD_SILENCE_MS or VAD_PREFIX_PADDING_MS:
+    if VAD_SILENCE_MS or VAD_PREFIX_PADDING_MS or VAD_START_SENSITIVITY or VAD_END_SENSITIVITY:
         detection = types.AutomaticActivityDetection()
         if VAD_SILENCE_MS:
             detection.silence_duration_ms = int(VAD_SILENCE_MS)
         if VAD_PREFIX_PADDING_MS:
             detection.prefix_padding_ms = int(VAD_PREFIX_PADDING_MS)
+        if VAD_START_SENSITIVITY:
+            detection.start_of_speech_sensitivity = getattr(
+                types.StartSensitivity, f"START_SENSITIVITY_{VAD_START_SENSITIVITY}")
+        if VAD_END_SENSITIVITY:
+            detection.end_of_speech_sensitivity = getattr(
+                types.EndSensitivity, f"END_SENSITIVITY_{VAD_END_SENSITIVITY}")
         config.realtime_input_config = types.RealtimeInputConfig(
             automatic_activity_detection=detection
         )
+
+    if PROACTIVE_AUDIO:
+        config.proactivity = types.ProactivityConfig(proactive_audio=True)
 
     if ENABLE_END_CALL:
         config.tools = [END_CALL_TOOL]
@@ -248,7 +335,7 @@ class GeminiLiveSession:
         self.on_turn = on_turn or (lambda role, text: None)
         self.on_event = on_event or (lambda name, data: None)
 
-        self.client = genai.Client(api_key=GEMINI_API_KEY)
+        self.client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
         self.session = None
         self.ready = asyncio.Event()
         self.runner: asyncio.Task | None = None
@@ -264,6 +351,7 @@ class GeminiLiveSession:
         self.heard: list[str] = []
         self.hangup_after_playback = False
         self.frames_in = 0
+        self.gate = NoiseGate() if NOISE_GATE else None
 
     # -- Vobiz -> here ------------------------------------------------------
 
@@ -293,16 +381,18 @@ class GeminiLiveSession:
             pcm = audio.to_gemini(
                 base64.b64decode(payload), self.vobiz.in_encoding, self.vobiz.in_rate
             )
-            try:
-                self.inbound.put_nowait(pcm)
-            except asyncio.QueueFull:
-                # Better to drop the oldest audio than to let the queue grow
-                # into a permanent delay behind the live conversation.
+            frames = self.gate.process(pcm, audio.GEMINI_INPUT_RATE) if self.gate else [pcm]
+            for frame in frames:
                 try:
-                    self.inbound.get_nowait()
-                    self.inbound.put_nowait(pcm)
-                except asyncio.QueueEmpty:
-                    pass
+                    self.inbound.put_nowait(frame)
+                except asyncio.QueueFull:
+                    # Better to drop the oldest audio than to let the queue grow
+                    # into a permanent delay behind the live conversation.
+                    try:
+                        self.inbound.get_nowait()
+                        self.inbound.put_nowait(frame)
+                    except asyncio.QueueEmpty:
+                        pass
 
         elif event == "dtmf":
             digit = (data.get("dtmf") or {}).get("digit", "")
@@ -473,6 +563,8 @@ class GeminiLiveSession:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
+        if self.gate:
+            logger.info(self.gate.summary())
         logger.info(
             f"session closed — {self.frames_in} frames in, "
             f"{self.vobiz.played_bytes} bytes played, "

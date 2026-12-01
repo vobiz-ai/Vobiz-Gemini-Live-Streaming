@@ -20,7 +20,7 @@ key = os.getenv("GEMINI_API_KEY", "")
 if not key:
     raise SystemExit("GEMINI_API_KEY is not set in .env")
 
-client = genai.Client(api_key=key)
+client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
 current = os.getenv("GEMINI_MODEL", "")
 
 print("Models supporting bidiGenerateContent (the Live API):\n")
